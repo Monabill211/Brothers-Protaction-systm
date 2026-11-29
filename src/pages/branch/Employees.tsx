@@ -7,6 +7,7 @@ import { useAuth } from '../../auth/auth-context'
 import { centerX, pad } from '../../lib/spacing'
 import { money } from '../../lib/format'
 import { SECTIONS, bySection, type Section } from '../../lib/sections'
+import EmployeeMoney from './EmployeeMoney'
 
 type Employee = {
   id: string
@@ -462,6 +463,7 @@ function EmployeeCard({ employee }: { employee: Employee }) {
               مسح
             </button>
           </div>
+          <EmployeeMoney employeeId={employee.id} />
         </>
       )}
     </div>

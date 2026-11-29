@@ -1,11 +1,11 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   addWeeks,
   endOfWeek,
   format,
-  isWithinInterval,
+  parseISO,
   startOfWeek,
 } from 'date-fns'
 import { ar } from 'date-fns/locale'
@@ -53,6 +53,12 @@ type Slip = {
   workLines: WorkLine[]
   workAmount: number
   total: number
+  extraDays: number
+  extraAmount: number
+  gross: number
+  advanceOutstanding: number
+  advanceDeduction: number
+  net: number
 }
 
 type AttendanceRow = {
@@ -61,12 +67,22 @@ type AttendanceRow = {
   check_in: string | null
 }
 type WorkRow = { employee_id: string; section: Section; rate: number }
+type WeekExtras = {
+  employee_id: string
+  extra_days: number
+  extra_amount: number
+  advance_outstanding: number
+}
 type RunRow = {
   employee_id: string
   days_worked: number
   days_amount: number
   work_amount: number
   total_amount: number
+  extra_days: number
+  extra_days_amount: number
+  advance_deduction: number
+  net_amount: number
   details: { daily_rate?: number; work?: WorkLine[] } | null
 }
 
@@ -82,6 +98,23 @@ const ghostBtnClass =
   'transition hover:bg-ink-800 disabled:cursor-not-allowed disabled:opacity-60'
 
 const round2 = (n: number) => Math.round(n * 100) / 100
+const cairoDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' })
+const cairoHour = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Africa/Cairo',
+  hour: '2-digit',
+  hourCycle: 'h23',
+})
+
+function cairoToday() {
+  return parseISO(cairoDate.format(new Date()))
+}
+
+// Both boundaries are Saturdays, when Cairo's offset is stable across midnight.
+function cairoWeekBoundary(date: Date) {
+  const midnightUtc = Date.parse(format(date, 'yyyy-MM-dd') + 'T00:00:00Z')
+  const offsetHours = Number(cairoHour.format(midnightUtc))
+  return new Date(midnightUtc - offsetHours * 60 * 60 * 1000).toISOString()
+}
 
 // ---------- الداتا ----------
 
@@ -104,7 +137,7 @@ async function fetchWeek(branchId: string, from: Date, to: Date) {
   const fromStr = format(from, 'yyyy-MM-dd')
   const toStr = format(to, 'yyyy-MM-dd')
 
-  const [att, work, runs, branch] = await Promise.all([
+  const [att, work, runs, branch, extras] = await Promise.all([
     supabase
       .from('attendance')
       .select('employee_id, work_date, check_in')
@@ -113,20 +146,22 @@ async function fetchWeek(branchId: string, from: Date, to: Date) {
     supabase
       .from('invoice_work')
       .select('employee_id, section, rate')
-      .gte('created_at', from.toISOString())
-      .lte('created_at', to.toISOString()),
+      .gte('created_at', cairoWeekBoundary(from))
+      .lt('created_at', cairoWeekBoundary(addWeeks(from, 1))),
     supabase
       .from('payroll_runs')
       .select(
-        'employee_id, days_worked, days_amount, work_amount, total_amount, details'
+        'employee_id, days_worked, days_amount, work_amount, total_amount, extra_days, extra_days_amount, advance_deduction, net_amount, details'
       )
       .eq('week_start', fromStr),
     supabase.from('branches').select('name').eq('id', branchId).maybeSingle(),
+    supabase.rpc('employee_week_extras', { p_week_start: fromStr }),
   ])
 
   if (att.error) throw att.error
   if (work.error) throw work.error
   if (runs.error) throw runs.error
+  if (extras.error) throw extras.error
 
   return {
     attendance: (att.data ?? []) as AttendanceRow[],
@@ -141,8 +176,13 @@ async function fetchWeek(branchId: string, from: Date, to: Date) {
       days_amount: Number(r.days_amount),
       work_amount: Number(r.work_amount),
       total_amount: Number(r.total_amount),
+      extra_days: Number(r.extra_days),
+      extra_days_amount: Number(r.extra_days_amount),
+      advance_deduction: Number(r.advance_deduction),
+      net_amount: Number(r.net_amount),
       details: r.details as RunRow['details'],
     })) as RunRow[],
+    extras: (extras.data ?? []) as WeekExtras[],
     branchName: (branch.data?.name as string | undefined) ?? '',
   }
 }
@@ -152,7 +192,8 @@ async function fetchWeek(branchId: string, from: Date, to: Date) {
 function buildSlip(
   emp: Employee,
   attendance: AttendanceRow[],
-  work: WorkRow[]
+  work: WorkRow[],
+  extras: WeekExtras | undefined
 ): Slip {
   // اليوم بيتحسب لو الموظف اتسجل له حضور
   const days = new Set(
@@ -188,6 +229,11 @@ function buildSlip(
 
   const daysAmount = round2(days * emp.daily_rate)
   const workAmount = round2(workLines.reduce((sum, l) => sum + l.amount, 0))
+  const extraDays = Number(extras?.extra_days ?? 0)
+  const extraAmount = Number(extras?.extra_amount ?? 0)
+  const gross = round2(daysAmount + extraAmount + workAmount)
+  const advanceOutstanding = Number(extras?.advance_outstanding ?? 0)
+  const advanceDeduction = Math.min(advanceOutstanding, Math.max(gross, 0))
 
   return {
     employee: emp,
@@ -196,11 +242,17 @@ function buildSlip(
     daysAmount,
     workLines,
     workAmount,
-    total: round2(daysAmount + workAmount),
+    extraDays,
+    extraAmount,
+    total: gross,
+    gross,
+    advanceOutstanding,
+    advanceDeduction,
+    net: round2(gross - advanceDeduction),
   }
 }
 
-function slipFromRun(emp: Employee, run: RunRow): Slip {
+function slipFromRun(emp: Employee, run: RunRow, advanceOutstanding: number): Slip {
   return {
     employee: emp,
     dailyRate: Number(run.details?.daily_rate ?? emp.daily_rate),
@@ -214,6 +266,12 @@ function slipFromRun(emp: Employee, run: RunRow): Slip {
     })),
     workAmount: run.work_amount,
     total: run.total_amount,
+    extraDays: run.extra_days,
+    extraAmount: run.extra_days_amount,
+    gross: run.total_amount,
+    advanceOutstanding,
+    advanceDeduction: run.advance_deduction,
+    net: run.net_amount,
   }
 }
 
@@ -224,9 +282,9 @@ function slipHtml(s: Slip, branchName: string, period: string) {
     ? s.workLines
         .map(
           (l) =>
-            `<tr><td>${esc(l.label)}</td><td>${l.count}</td><td dir="ltr">${num(
+            `<tr><td>${esc(l.label)}</td><td>${l.count}</td><td dir="ltr">${money(
               l.rate
-            )}</td><td dir="ltr">${num(l.amount)}</td></tr>`
+            )}</td><td dir="ltr">${money(l.amount)}</td></tr>`
         )
         .join('')
     : '<tr><td colspan="4" class="muted">مفيش شغل متسجل في الأسبوع ده</td></tr>'
@@ -246,30 +304,37 @@ function slipHtml(s: Slip, branchName: string, period: string) {
       </div>
       <div class="card">
         <div class="label">اليومية</div>
-        <div class="value" dir="ltr" style="text-align:right">${num(s.dailyRate)} ج.م</div>
+        <div class="value" dir="ltr" style="text-align:right">${money(s.dailyRate)}</div>
       </div>
     </div>
 
     <h3>الحضور</h3>
     <table>
       <thead><tr><th>عدد الأيام</th><th>اليومية</th><th>المبلغ</th></tr></thead>
-      <tbody><tr><td>${s.days}</td><td dir="ltr">${num(
+      <tbody><tr><td>${s.days}</td><td dir="ltr">${money(
         s.dailyRate
-      )}</td><td dir="ltr">${num(s.daysAmount)}</td></tr></tbody>
+      )}</td><td dir="ltr">${money(s.daysAmount)}</td></tr>
+      ${s.extraDays > 0 ? `<tr><td>يوم زيادة (${num(s.extraDays)})</td><td dir="ltr">${money(s.dailyRate)}</td><td dir="ltr">${money(s.extraAmount)}</td></tr>` : ''}
+      </tbody>
     </table>
 
     <h3>الشغل</h3>
     <table>
       <thead><tr><th>الجزء / الخدمة</th><th>العدد</th><th>النسبة</th><th>المبلغ</th></tr></thead>
       <tbody>${workRows}</tbody>
-      <tfoot><tr><td colspan="3">إجمالي الشغل</td><td dir="ltr">${num(
+      <tfoot><tr><td colspan="3">إجمالي الشغل</td><td dir="ltr">${money(
         s.workAmount
       )}</td></tr></tfoot>
     </table>
 
+    <div class="summary">
+      <div><span>الإجمالي</span><span dir="ltr">${money(s.gross)}</span></div>
+      <div><span>خصم السلف</span><span dir="ltr">${money(s.advanceDeduction ? -s.advanceDeduction : 0)}</span></div>
+      <div><strong>الصافي</strong><strong dir="ltr">${money(s.net)}</strong></div>
+    </div>
     <div class="total">
-      <span>الإجمالي المستحق</span>
-      <span class="amount" dir="ltr">${num(s.total)} ج.م</span>
+      <span>الصافي المستحق للموظف</span>
+      <span class="amount" dir="ltr">${money(s.net)}</span>
     </div>
 
     <div class="note">${esc(BRAND.payslipNote)}</div>
@@ -299,7 +364,7 @@ function Row({
   value,
   strong = false,
 }: {
-  label: string
+  label: ReactNode
   value: number
   strong?: boolean
 }) {
@@ -321,6 +386,7 @@ function SlipCard({
   approved,
   changed,
   approving,
+  approvalPending,
   onApprove,
   onPrint,
 }: {
@@ -328,6 +394,7 @@ function SlipCard({
   approved: boolean
   changed: boolean
   approving: boolean
+  approvalPending: boolean
   onApprove: () => void
   onPrint: () => void
 }) {
@@ -356,13 +423,19 @@ function SlipCard({
 
       <div className="flex flex-col text-sm" style={{ gap: 8 }}>
         <Row
-          label={`الحضور (${slip.days} يوم × ${money(slip.dailyRate)})`}
+          label={<>الحضور ({slip.days} يوم × <bdi dir="ltr">{money(slip.dailyRate)}</bdi>)</>}
           value={slip.daysAmount}
         />
+        {slip.extraDays > 0 && (
+          <Row
+            label={<>يوم زيادة ({num(slip.extraDays)} × <bdi dir="ltr">{money(slip.dailyRate)}</bdi>)</>}
+            value={slip.extraAmount}
+          />
+        )}
         {slip.workLines.map((l) => (
           <Row
             key={`${l.section}-${l.rate}`}
-            label={`${l.label} (${l.count} × ${money(l.rate)})`}
+            label={<>{l.label} ({l.count} × <bdi dir="ltr">{money(l.rate)}</bdi>)</>}
             value={l.amount}
           />
         ))}
@@ -371,7 +444,14 @@ function SlipCard({
         )}
 
         <div className="border-t border-ink-700" style={{ marginTop: 4 }} />
-        <Row label="الإجمالي" value={slip.total} strong />
+        <Row label="الإجمالي" value={slip.gross} />
+        {slip.advanceDeduction > 0 && <Row label="خصم السلف" value={-slip.advanceDeduction} />}
+        <Row label="الصافي" value={slip.net} strong />
+        {slip.advanceOutstanding > slip.advanceDeduction && (
+          <p className="text-xs text-ink-400">
+            فاضل سلفة <bdi dir="ltr">{money(slip.advanceOutstanding - slip.advanceDeduction)}</bdi> هتتخصم الأسابيع الجاية
+          </p>
+        )}
       </div>
 
       {changed && (
@@ -388,7 +468,7 @@ function SlipCard({
         {(!approved || changed) && (
           <button
             type="button"
-            disabled={approving}
+            disabled={approvalPending}
             onClick={onApprove}
             className={`${primaryBtnClass} flex-1`}
             style={{ ...pad(10, 16), gap: 6 }}
@@ -420,7 +500,7 @@ function SlipCard({
 export default function Payroll() {
   const { profile } = useAuth()
   const queryClient = useQueryClient()
-  const [anchor, setAnchor] = useState(() => new Date())
+  const [anchor, setAnchor] = useState(cairoToday)
 
   const branchId = profile?.branch_id ?? null
 
@@ -428,8 +508,7 @@ export default function Payroll() {
   const from = startOfWeek(anchor, { weekStartsOn: 6 })
   const to = endOfWeek(anchor, { weekStartsOn: 6 })
   const fromStr = format(from, 'yyyy-MM-dd')
-  const toStr = format(to, 'yyyy-MM-dd')
-  const includesToday = isWithinInterval(new Date(), { start: from, end: to })
+  const includesToday = format(startOfWeek(cairoToday(), { weekStartsOn: 6 }), 'yyyy-MM-dd') === fromStr
   const period = `من ${format(from, 'd MMMM', { locale: ar })} إلى ${format(
     to,
     'd MMMM yyyy',
@@ -454,51 +533,55 @@ export default function Payroll() {
   const items = week
     ? employees
         .map((emp) => {
-          const live = buildSlip(emp, week.attendance, week.work)
+          const extras = week.extras.find((row) => row.employee_id === emp.id)
+          const live = buildSlip(emp, week.attendance, week.work, extras)
           const run = week.runs.find((r) => r.employee_id === emp.id)
-          const saved = run ? slipFromRun(emp, run) : null
+          const saved = run ? slipFromRun(emp, run, live.advanceOutstanding) : null
           return {
             live,
             saved,
             slip: saved ?? live,
-            changed: !!saved && Math.abs(saved.total - live.total) > 0.005,
+            changed: !!saved && (
+              Math.abs(saved.gross - live.gross) > 0.005 ||
+              Math.abs(saved.advanceDeduction - live.advanceDeduction) > 0.005
+            ),
           }
         })
-        .filter((i) => i.slip.employee.is_active || i.slip.total > 0 || i.saved)
+        .filter(({ live, saved }) => live.employee.is_active || live.gross > 0 ||
+          saved || live.extraDays > 0 || live.advanceDeduction > 0)
     : []
 
-  const grandTotal = round2(items.reduce((sum, i) => sum + i.slip.total, 0))
+  const grandNet = round2(items.reduce((sum, i) => sum + i.slip.net, 0))
+  const grandGross = round2(items.reduce((sum, i) => sum + i.slip.gross, 0))
+  const grandDeductions = round2(items.reduce((sum, i) => sum + i.slip.advanceDeduction, 0))
   const approvedCount = items.filter((i) => i.saved).length
-  // الموظف اللي بيتعتمد دلوقتي (عشان نقفل زرار الكارت بتاعه بس)
-  const [approvingId, setApprovingId] = useState<string | null>(null)
-
   // اعتماد موظف واحد في المرة
   const approveMutation = useMutation({
-    mutationFn: async (live: Slip) => {
-      const { error } = await supabase.from('payroll_runs').upsert(
-        {
-          branch_id: branchId,
-          employee_id: live.employee.id,
-          week_start: fromStr,
-          week_end: toStr,
-          days_worked: live.days,
-          days_amount: live.daysAmount,
-          work_amount: live.workAmount,
-          details: { daily_rate: live.dailyRate, work: live.workLines },
-        },
-        { onConflict: 'employee_id,week_start' }
-      )
+    mutationFn: async ({ live, weekStart }: { live: Slip; weekStart: string }) => {
+      const { error } = await supabase.rpc('approve_payroll', {
+        p_employee_id: live.employee.id,
+        p_week_start: weekStart,
+        p_days_worked: live.days,
+        p_days_amount: live.daysAmount,
+        p_work_amount: live.workAmount,
+        p_details: { daily_rate: live.dailyRate, work: live.workLines },
+      })
       if (error) throw error
     },
-    onMutate: (live) => setApprovingId(live.employee.id),
-    onSettled: () => setApprovingId(null),
-    onSuccess: (_data, live) => {
+    onSuccess: async (_data, { live }) => {
       toast.success(`تم اعتماد ${live.employee.full_name}`)
-      queryClient.invalidateQueries({ queryKey: ['payroll-week'] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['payroll-week'] }),
+        queryClient.invalidateQueries({ queryKey: ['advance-balances'] }),
+        queryClient.invalidateQueries({ queryKey: ['employee-money-history', live.employee.id] }),
+      ])
     },
     onError: (e) => {
       console.error(e)
-      toast.error('مقدرتش أعتمد القبض. اتأكد إنك داخل بحساب مدير الفرع')
+      const code = 'code' in e ? e.code : undefined
+      toast.error(code === 'PGRST202' || code === '42883'
+        ? 'دالة اعتماد القبض مش موجودة. شغّل ملف SQL رقم 18 وجرّب تاني'
+        : 'مقدرتش أعتمد القبض. اتأكد إنك داخل بحساب مدير الفرع وجرّب تاني')
     },
   })
 
@@ -544,7 +627,7 @@ export default function Payroll() {
           {!includesToday && (
             <button
               type="button"
-              onClick={() => setAnchor(new Date())}
+              onClick={() => setAnchor(cairoToday())}
               className="text-sm font-semibold text-brand-400 hover:underline"
             >
               ارجع للأسبوع الحالي
@@ -573,7 +656,7 @@ export default function Payroll() {
           className="rounded-lg border border-brand-700 bg-brand-900/40 text-sm text-brand-100"
           style={pad(16)}
         >
-          مقدرتش أحمّل القبض. اتأكد إنك داخل بحساب مدير الفرع وإن ملفات الـ SQL
+          مقدرتش أحمّل القبض. اتأكد إنك داخل بحساب مدير الفرع وإن ملفات الـ SQL، ومنها ملف 18،
           اتشغلت.
         </p>
       )}
@@ -595,13 +678,17 @@ export default function Payroll() {
             style={{ ...pad(20), gap: 16 }}
           >
             <div>
-              <p className="text-sm text-ink-400">إجمالي قبض الأسبوع</p>
+              <p className="text-sm text-ink-400">صافي قبض الأسبوع</p>
               <p
                 dir="ltr"
                 className="text-right text-2xl font-bold"
                 style={{ marginTop: 4 }}
               >
-                {money(grandTotal)}
+                {money(grandNet)}
+              </p>
+              <p className="text-sm text-ink-400" style={{ marginTop: 4 }}>
+                الإجمالي <bdi dir="ltr">{money(grandGross)}</bdi>
+                {' · '}خصم السلف <bdi dir="ltr">{money(grandDeductions)}</bdi>
               </p>
               <p className="text-sm text-ink-400" style={{ marginTop: 4 }}>
                 معتمد {approvedCount} من {items.length}
@@ -635,8 +722,11 @@ export default function Payroll() {
                 slip={i.slip}
                 approved={!!i.saved}
                 changed={i.changed}
-                approving={approvingId === i.slip.employee.id}
-                onApprove={() => approveMutation.mutate(i.live)}
+                approving={approveMutation.isPending &&
+                  approveMutation.variables?.live.employee.id === i.slip.employee.id &&
+                  approveMutation.variables.weekStart === fromStr}
+                approvalPending={approveMutation.isPending}
+                onApprove={() => approveMutation.mutate({ live: i.live, weekStart: fromStr })}
                 onPrint={() => printSlips([i.slip], week.branchName, period)}
               />
             ))}
