@@ -15,7 +15,12 @@ export type PrintableInvoice = {
   plate: string
   price: number
   notes: string
-  work: { employee: string; section: string; rate: number }[]
+  work: {
+    employee: string
+    section: string
+    rate: number
+    serviceName?: string | null
+  }[]
   expenses: { description: string; amount: number }[]
   itemName: string | null
   itemQty: number
@@ -264,7 +269,7 @@ export function printInternalInvoice(inv: PrintableInvoice) {
           .map(
             (w) =>
               `<tr><td>${esc(w.employee)}</td><td>${esc(
-                SECTION_LABEL[w.section] ?? w.section
+                w.serviceName || SECTION_LABEL[w.section] || w.section
               )}</td><td dir="ltr">${num(w.rate)}</td></tr>`
           )
           .join('')}

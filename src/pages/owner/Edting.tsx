@@ -34,6 +34,10 @@ export function EditInvoiceModal({ invoice, employees, onClose, onSaved }: Props
       employee_id: w.employee_id,
       section: w.section,
       rate: String(w.rate),
+      skip_inventory: w.skip_inventory,
+      inventory_item_id: w.inventory_item_id,
+      inventory_item_name: w.inventory_item_name,
+      custom_service_name: w.custom_service_name,
     }))
   )
   const [expenses, setExpenses] = useState(
@@ -72,6 +76,10 @@ export function EditInvoiceModal({ invoice, employees, onClose, onSaved }: Props
               employee_id: w.employee_id,
               section: w.section,
               rate: Number(w.rate),
+              skip_inventory: w.skip_inventory,
+              inventory_item_id: w.inventory_item_id,
+              inventory_item_name: w.inventory_item_name,
+              custom_service_name: w.custom_service_name,
             })),
         p_lines: isManual
           ? lines.map((l) => ({
@@ -262,6 +270,10 @@ export function EditInvoiceModal({ invoice, employees, onClose, onSaved }: Props
                         employee_id: branchEmployees[0]?.id ?? '',
                         section: sections[0]?.[0] ?? '',
                         rate: '100',
+                        skip_inventory: false,
+                        inventory_item_id: null,
+                        inventory_item_name: null,
+                        custom_service_name: null,
                       },
                     ])
                   }

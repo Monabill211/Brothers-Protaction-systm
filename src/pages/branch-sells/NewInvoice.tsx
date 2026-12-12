@@ -69,7 +69,7 @@ function errorMessage(e: unknown) {
   if (msg.includes('customer not found')) return 'العميل مش موجود في فرعك'
   if (msg.includes('not allowed'))
     return 'الصفحة دي للسيلز ومدير الفرع بس'
-  return 'مقدرتش أحفظ الفاتورة. اتأكد إن ملفات 08 و12 اتشغّلت وإنك داخل بحساب سيلز أو مدير فرع'
+  return 'مقدرتش أحفظ الفاتورة. اتأكد إن ملفات 08 و12 و16 اتشغّلت وإنك داخل بحساب سيلز أو مدير فرع'
 }
 
 // ---------- الداتا ----------
@@ -156,9 +156,11 @@ export default function NewInvoice() {
   // مصروفات الشغل
   const [expenses, setExpenses] = useState<ExpenseRow[]>([])
 
-  // المخزون: undefined = لسه ماتغيّرش (الافتراضي أول صنف موجود)، '' = من غير خصم
+  // المخزون: undefined = أول رول متاح افتراضياً، '' = من غير رول.
   const [itemChoice, setItemChoice] = useState<string | undefined>(undefined)
   const [itemQty, setItemQty] = useState('1')
+  const [skipInventory, setSkipInventory] = useState(false)
+  const [customServiceName, setCustomServiceName] = useState('')
 
   // السعر
   const [price, setPrice] = useState('')
@@ -203,7 +205,8 @@ export default function NewInvoice() {
 
   const itemId =
     itemChoice === undefined ? (availableItems[0]?.id ?? '') : itemChoice
-  const selectedItem = items.find((i) => i.id === itemId) ?? null
+  const selectedItem = items.find((item) => item.id === itemId) ?? null
+  const noRollSelected = itemChoice === ''
 
   // حسابات حية
   const selectedSections = SECTIONS.filter((s) => assign[s.key])
@@ -225,6 +228,8 @@ export default function NewInvoice() {
       const work = selectedSections.map((s) => ({
         employee_id: assign[s.key],
         section: s.key,
+        skip_inventory: skipInventory,
+        custom_service_name: noRollSelected ? customServiceName.trim() : null,
       }))
       const expenseRows = expenses
         .filter((e) => e.description.trim() || e.amount.trim())
@@ -273,6 +278,7 @@ export default function NewInvoice() {
             employees.find((e) => e.id === assign[s.key])?.full_name ?? '—',
           section: s.key,
           rate: rates[s.key] ?? 0,
+          serviceName: noRollSelected ? customServiceName.trim() : null,
         })),
         expenses: expenses
           .filter((e) => e.description.trim() && !Number.isNaN(toNumber(e.amount)))
@@ -280,7 +286,9 @@ export default function NewInvoice() {
             description: e.description.trim(),
             amount: toNumber(e.amount),
           })),
-        itemName: selectedItem ? selectedItem.name : null,
+        itemName: noRollSelected
+          ? customServiceName.trim()
+          : selectedItem?.name ?? null,
         itemQty: selectedItem ? toNumber(itemQty) : 0,
       })
 
@@ -308,6 +316,8 @@ export default function NewInvoice() {
     setExpenses([])
     setItemChoice(undefined)
     setItemQty('1')
+    setSkipInventory(false)
+    setCustomServiceName('')
     setPrice('')
     setNotes('')
     setSaved(null)
@@ -332,6 +342,10 @@ export default function NewInvoice() {
       toast.error('اختار الموظف اللي عمل على جزء واحد على الأقل')
       return
     }
+    if (noRollSelected && !customServiceName.trim()) {
+      toast.error('اكتب اسم الخدمة')
+      return
+    }
     if (missingRates.length > 0) {
       toast.error('مدير الفرع لسه ماحددش نسبة بعض الأجزاء المختارة')
       return
@@ -349,7 +363,7 @@ export default function NewInvoice() {
         return
       }
     }
-    if (selectedItem) {
+    if (selectedItem && !skipInventory) {
       const q = toNumber(itemQty)
       if (Number.isNaN(q) || q <= 0) {
         toast.error('اكتب كمية الرول بشكل صحيح')
@@ -652,42 +666,57 @@ export default function NewInvoice() {
             الرول اللي اتستخدم في العربية دي.
           </p>
         </div>
-
         {itemsQuery.data && availableItems.length === 0 ? (
           <p className="text-sm text-ink-400">
             مفيش أصناف متاحة في المخزون، فمش هيتخصم حاجة.
           </p>
         ) : (
-          <div className="grid sm:grid-cols-3" style={{ gap: 12 }}>
-            <select
-              value={itemId}
-              onChange={(e) => setItemChoice(e.target.value)}
-              className={`${inputClass} sm:col-span-2`}
-              style={pad(12, 12)}
-            >
-              <option value="">من غير خصم</option>
-              {availableItems.map((i) => (
-                <option key={i.id} value={i.id}>
-                  {i.name} (متاح {i.quantity} {i.unit})
-                </option>
-              ))}
-            </select>
+          <>
+            <div className="grid sm:grid-cols-3" style={{ gap: 12 }}>
+              <select
+                value={itemId}
+                onChange={(e) => setItemChoice(e.target.value)}
+                className={`${inputClass} sm:col-span-2`}
+                style={pad(12, 12)}
+              >
+                <option value="">من غير خصم</option>
+                {availableItems.map((i) => (
+                  <option key={i.id} value={i.id}>
+                    {i.name} (متاح {i.quantity} {i.unit})
+                  </option>
+                ))}
+              </select>
 
-            <input
-              type="text"
-              inputMode="decimal"
-              dir="ltr"
-              value={itemQty}
-              disabled={!selectedItem}
-              onChange={(e) => setItemQty(e.target.value)}
-              placeholder="الكمية"
-              className={`${inputClass} text-left disabled:opacity-50`}
-              style={pad(12, 16)}
-            />
-          </div>
+              <input
+                type="text"
+                inputMode="decimal"
+                dir="ltr"
+                value={itemQty}
+                disabled={!selectedItem}
+                onChange={(e) => setItemQty(e.target.value)}
+                placeholder="الكمية"
+                className={`${inputClass} text-left disabled:opacity-50`}
+                style={pad(12, 16)}
+              />
+            </div>
+            {noRollSelected && (
+              <label className="flex flex-col text-sm font-semibold" style={{ gap: 6 }}>
+                اسم الخدمة
+                <input
+                  type="text"
+                  required
+                  value={customServiceName}
+                  onChange={(e) => setCustomServiceName(e.target.value)}
+                  placeholder="اكتب اسم الخدمة"
+                  className={inputClass}
+                  style={pad(12, 14)}
+                />
+              </label>
+            )}
+    
+          </>
         )}
       </section>
-
       {/* 6) السعر */}
       <section
         className={`${cardClass} flex flex-col`}

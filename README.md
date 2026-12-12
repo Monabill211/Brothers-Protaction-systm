@@ -22,7 +22,8 @@ VITE_SUPABASE_ANON_KEY=sb_publishable_...
 
 ## Supabase
 
-1. في **SQL Editor** شغّل الملفات اللي في `supabase/sql/` بالترتيب (01 → 14)، واحد واحد.
+1. في **SQL Editor** شغّل الملفات اللي في `supabase/sql/` بالترتيب (01 → 15)، واحد واحد.
+   لو قاعدة البيانات متجهّزة لحد 14، شغّل `15_owner_invoice_deletion.sql` بس قبل نشر تحديث الواجهة. لو شغّلت نسخة قديمة من ملف 15، شغّل النسخة الحالية تاني عشان تضيف دالة `owner_delete_invoice`.
 2. اعمل يوزر المناجر من Authentication ← Users ← Add user (فعّل Auto Confirm User)، وبعدين شغّل:
 
 ```sql

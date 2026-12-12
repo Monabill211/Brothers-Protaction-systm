@@ -1,14 +1,17 @@
-import { useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { format, isWithinInterval } from 'date-fns'
 import { ar } from 'date-fns/locale'
 import {
   MdChevronLeft,
   MdChevronRight,
+  MdDeleteOutline,
   MdEdit,
   MdExpandLess,
   MdExpandMore,
 } from 'react-icons/md'
+import { toast } from 'sonner'
+import { useAuth } from '../../auth/auth-context'
 import { supabase } from '../../lib/supabase'
 import { centerX, pad } from '../../lib/spacing'
 import { money } from '../../lib/format'
@@ -45,7 +48,16 @@ export type Invoice = {
   customer_phone: string | null
   kind: string
   lines: { description: string; amount: number }[]
-  work: { employee_id: string; section: string; rate: number; employee: string }[]
+  work: {
+    employee_id: string
+    section: string
+    rate: number
+    employee: string
+    skip_inventory: boolean
+    inventory_item_id: string | null
+    inventory_item_name: string | null
+    custom_service_name: string | null
+  }[]
   expenses: { description: string; amount: number }[]
 }
 
@@ -74,6 +86,13 @@ function parseInvoice(r: Record<string, unknown>): Invoice {
       employee_id: String(w.employee_id ?? ''),
       section: String(w.section),
       rate: Number(w.rate),
+      skip_inventory: w.skip_inventory === true,
+      inventory_item_id: (w.inventory_item_id as string | null) ?? null,
+      inventory_item_name:
+        (w.inventory_item_name as string | null) ??
+        one<{ name?: string }>(w.inventory_items)?.name ??
+        null,
+      custom_service_name: (w.custom_service_name as string | null) ?? null,
       employee: one<{ full_name?: string }>(w.employees)?.full_name ?? '—',
     })
   )
@@ -121,7 +140,7 @@ async function fetchInvoices(from: Date, to: Date): Promise<Invoice[]> {
       'id, invoice_no, branch_id, car_model, plate_number, car_year, car_color, total_price, notes, created_at, kind, ' +
         'customers(name, phone), ' +
         'invoice_lines(description, amount, position), ' +
-        'invoice_work(employee_id, section, rate, employees(full_name)), ' +
+        'invoice_work(employee_id, section, rate, skip_inventory, inventory_item_id, inventory_item_name, custom_service_name, inventory_items(name), employees(full_name)), ' +
         'invoice_expenses(description, amount)'
     )
     .gte('created_at', from.toISOString())
@@ -230,10 +249,12 @@ function InvoiceCard({
   invoice,
   branchName,
   onEdit,
+  onDelete,
 }: {
   invoice: Invoice
   branchName: string
   onEdit: (inv: Invoice) => void
+  onDelete?: (inv: Invoice) => void
 }) {
   const [open, setOpen] = useState(false)
   const jobExpenses = jobExpensesOf(invoice)
@@ -328,8 +349,18 @@ function InvoiceCard({
                   <span>
                     {w.employee}{' '}
                     <span className="text-ink-400">
-                      — {SECTION_LABEL[w.section] ?? w.section}
+                      — {w.custom_service_name || SECTION_LABEL[w.section] || w.section}
                     </span>
+                    {w.inventory_item_name && (
+                      <span className="mr-2 text-xs text-ink-400">
+                        الرول: {w.inventory_item_name}
+                      </span>
+                    )}
+                    {w.skip_inventory && (
+                      <span className="mr-2 rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-semibold text-amber-300">
+                        No inventory deduction
+                      </span>
+                    )}
                   </span>
                   <span dir="ltr" className="font-semibold">
                     {money(w.rate)}
@@ -389,11 +420,21 @@ function InvoiceCard({
             </div>
           )}
 
-          {/* زرار التعديل */}
           <div
-            className="flex justify-end border-t border-ink-700"
-            style={{ paddingTop: 12 }}
+            className="flex flex-wrap justify-end border-t border-ink-700"
+            style={{ paddingTop: 12, gap: 8 }}
           >
+            {onDelete && (
+              <button
+                type="button"
+                onClick={() => onDelete(invoice)}
+                className="flex items-center rounded-lg border border-red-500/40 bg-red-500/10 text-sm font-semibold text-red-300 hover:bg-red-500/20"
+                style={{ ...pad(8, 14), gap: 6 }}
+              >
+                <MdDeleteOutline size={18} aria-hidden="true" />
+                حذف الفاتورة
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onEdit(invoice)}
@@ -410,15 +451,133 @@ function InvoiceCard({
   )
 }
 
+function DeleteInvoiceDialog({
+  invoice,
+  pending,
+  error,
+  onCancel,
+  onConfirm,
+}: {
+  invoice: Invoice
+  pending: boolean
+  error: string | null
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    dialog.showModal()
+    cancelRef.current?.focus()
+    return () => dialog.close()
+  }, [])
+
+  return (
+    <dialog
+      ref={dialogRef}
+      dir="rtl"
+      aria-labelledby="delete-invoice-title"
+      aria-describedby="delete-invoice-warning"
+      onCancel={(event) => {
+        event.preventDefault()
+        if (!pending) onCancel()
+      }}
+      className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-ink-700 bg-ink-900 text-ink-100 backdrop:bg-black/60"
+      style={pad(20)}
+    >
+      <h2 id="delete-invoice-title" className="text-lg font-bold">
+        حذف الفاتورة <bdi>#{invoice.invoice_no}</bdi>
+      </h2>
+      <p id="delete-invoice-warning" className="mt-2 text-sm text-ink-400">
+        هيتم حذف الفاتورة وبنودها نهائيًا. الإجراء ده ما ينفعش تتراجع عنه.
+      </p>
+      {error && <p role="alert" className="mt-3 text-sm text-red-300">{error}</p>}
+      <div className="mt-5 flex flex-wrap justify-end gap-2">
+        <button
+          ref={cancelRef}
+          type="button"
+          disabled={pending}
+          onClick={onCancel}
+          className="rounded-lg border border-ink-700 px-4 py-2 disabled:opacity-50"
+        >
+          إلغاء
+        </button>
+        <button
+          type="button"
+          disabled={pending}
+          onClick={onConfirm}
+          className="rounded-lg bg-red-700 px-4 py-2 font-semibold text-white hover:bg-red-600 disabled:opacity-50"
+        >
+          {pending ? 'جاري الحذف...' : 'حذف الفاتورة'}
+        </button>
+      </div>
+    </dialog>
+  )
+}
+
 // ---------- الصفحة ----------
 
 export default function Operations() {
   const queryClient = useQueryClient()
+  const { session, profile } = useAuth()
+  const canDelete = profile?.role === 'owner' && session?.user?.id === profile.id
   const [period, setPeriod] = useState<Period>('day')
   const [anchor, setAnchor] = useState(() => new Date())
   const [branchFilter, setBranchFilter] = useState<string>('all')
   const [search, setSearch] = useState('')
   const [editing, setEditing] = useState<Invoice | null>(null)
+  const [deleting, setDeleting] = useState<Invoice | null>(null)
+
+  const deleteInvoice = useMutation({
+    mutationFn: async (invoice: Invoice) => {
+      if (!canDelete) throw new Error('حذف الفواتير متاح للمالك فقط.')
+
+      const { data, error } = await supabase.rpc('owner_delete_invoice', {
+        p_invoice_id: invoice.id,
+      })
+
+      if (error) {
+        const summary = error.code === 'PGRST202'
+          ? 'شغّل ملف 15_owner_invoice_deletion.sql في Supabase الأول.'
+          : error.code === '42501'
+            ? 'تعذر الحذف بسبب صلاحيات الحساب.'
+            : error.code === 'P0002'
+              ? 'الفاتورة غير موجودة. حدّث قائمة الفواتير.'
+              : 'تعذر حذف الفاتورة.'
+        const details = [error.code, error.message, error.details, error.hint]
+          .filter(Boolean)
+          .join(' — ')
+        throw new Error(details ? `${summary} ${details}` : summary)
+      }
+      if (data !== invoice.id) {
+        throw new Error('Supabase ما أكدش حذف الفاتورة. حدّث القائمة واتأكد من حالة الفاتورة.')
+      }
+    },
+    onSuccess: async (_, invoice) => {
+      const operationsKey = ['operations']
+      await queryClient.cancelQueries({ queryKey: operationsKey })
+      queryClient.setQueriesData<Invoice[]>({ queryKey: operationsKey }, (cached) =>
+        cached?.filter((row) => row.id !== invoice.id)
+      )
+      const affectedKeys = [
+        operationsKey,
+        ['finance'],
+        ['customers'],
+        ['customer-invoices'],
+        ['inventory-movements'],
+        ['service-alerts'],
+        ['payroll-week'],
+        ['closing-totals'],
+        ['closing-details'],
+      ]
+      setDeleting(null)
+      toast.success(`تم حذف الفاتورة #${invoice.invoice_no}`)
+      await Promise.all(affectedKeys.map((queryKey) => queryClient.invalidateQueries({ queryKey })))
+    },
+  })
 
   const { from, to } = getRange(period, anchor)
   const includesToday = isWithinInterval(new Date(), { start: from, end: to })
@@ -620,6 +779,10 @@ export default function Operations() {
                   invoice={inv}
                   branchName={branchName(inv.branch_id)}
                   onEdit={setEditing}
+                  onDelete={canDelete ? (invoice) => {
+                    deleteInvoice.reset()
+                    setDeleting(invoice)
+                  } : undefined}
                 />
               ))}
             </section>
@@ -641,6 +804,15 @@ export default function Operations() {
             setEditing(null)
             queryClient.invalidateQueries({ queryKey: ['operations'] })
           }}
+        />
+      )}
+      {canDelete && deleting && (
+        <DeleteInvoiceDialog
+          invoice={deleting}
+          pending={deleteInvoice.isPending}
+          error={deleteInvoice.error?.message ?? null}
+          onCancel={() => setDeleting(null)}
+          onConfirm={() => deleteInvoice.mutate(deleting)}
         />
       )}
     </div>
