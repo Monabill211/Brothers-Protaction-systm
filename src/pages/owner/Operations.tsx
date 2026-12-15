@@ -61,6 +61,18 @@ export type Invoice = {
   expenses: { description: string; amount: number }[]
 }
 
+type OperationsExpense = {
+  id: string
+  branch_id: string
+  date: string
+  amount: number
+  description: string
+  type: string
+  recorded_by: string | null
+  invoice: string | null
+  searchable: string[]
+}
+
 // Tailwind للـ layout والألوان بس، والـ padding/margin/gap كلها inline
 const cardClass = 'rounded-2xl border border-ink-700 bg-ink-900'
 
@@ -146,10 +158,98 @@ async function fetchInvoices(from: Date, to: Date): Promise<Invoice[]> {
     .gte('created_at', from.toISOString())
     .lte('created_at', to.toISOString())
     .order('created_at', { ascending: false })
-  if (error) throw error
+  if (error) {
+    console.error('Failed to load operations invoices:', error)
+    throw error
+  }
 
   return ((data ?? []) as unknown as Record<string, unknown>[]).map(
     parseInvoice
+  )
+}
+
+async function fetchOperationsExpenses(
+  from: Date,
+  to: Date,
+  branchId: string | null,
+  isBranchManager: boolean
+): Promise<OperationsExpense[]> {
+  if (isBranchManager && !branchId) return []
+  const fromDay = format(from, 'yyyy-MM-dd')
+  const toDay = format(to, 'yyyy-MM-dd')
+
+  let generalQuery = supabase
+    .from('expenses')
+    .select('id, branch_id, amount, reason, expense_date, created_at, profiles(full_name)')
+    .gte('expense_date', fromDay)
+    .lte('expense_date', toDay)
+    .order('expense_date', { ascending: false })
+    .order('created_at', { ascending: false })
+  let invoiceQuery = supabase
+    .from('invoice_expenses')
+    .select('id, branch_id, invoice_id, description, amount, created_at, invoices(invoice_no, car_model, plate_number, customers(name))')
+    .gte('created_at', from.toISOString())
+    .lte('created_at', to.toISOString())
+    .order('created_at', { ascending: false })
+
+  if (branchId) {
+    generalQuery = generalQuery.eq('branch_id', branchId)
+    invoiceQuery = invoiceQuery.eq('branch_id', branchId)
+  }
+
+  const [generalResult, invoiceResult] = await Promise.all([
+    generalQuery,
+    invoiceQuery,
+  ])
+  if (generalResult.error) {
+    console.error('Failed to load general operations expenses:', generalResult.error)
+    throw generalResult.error
+  }
+  if (invoiceResult.error) {
+    console.error('Failed to load invoice operations expenses:', invoiceResult.error)
+    throw invoiceResult.error
+  }
+
+  const general = ((generalResult.data ?? []) as unknown as Record<string, unknown>[]).map((row) => {
+    const profile = one<{ full_name?: string }>(row.profiles)
+    const description = String(row.reason)
+    return {
+      id: `general-${String(row.id)}`,
+      branch_id: String(row.branch_id),
+      date: String(row.expense_date),
+      amount: Number(row.amount),
+      description,
+      type: 'مصروف عام',
+      recorded_by: profile?.full_name ?? null,
+      invoice: null,
+      searchable: [description, profile?.full_name ?? '', 'مصروف عام'],
+    }
+  })
+
+  const jobExpenses = ((invoiceResult.data ?? []) as unknown as Record<string, unknown>[]).map((row) => {
+    const invoice = one<Record<string, unknown>>(row.invoices)
+    const customer = one<{ name?: string }>(invoice?.customers)
+    const invoiceNo = invoice?.invoice_no == null ? null : String(invoice.invoice_no)
+    const car = [invoice?.car_model, invoice?.plate_number].filter(Boolean).join(' · ')
+    const invoiceLabel = invoiceNo
+      ? `فاتورة #${invoiceNo}${customer?.name ? ` · ${customer.name}` : ''}${car ? ` · ${car}` : ''}`
+      : car || customer?.name || `فاتورة ${String(row.invoice_id)}`
+    const description = String(row.description)
+    return {
+      id: `job-${String(row.id)}`,
+      branch_id: String(row.branch_id),
+      date: String(row.created_at),
+      amount: Number(row.amount),
+      description,
+      type: 'مصروف عملية',
+      recorded_by: null,
+      invoice: invoiceLabel,
+      searchable: [description, invoiceLabel, invoiceNo ?? '', customer?.name ?? '', car, 'مصروف عملية'],
+    }
+  })
+
+  return [...general, ...jobExpenses].sort(
+    (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
   )
 }
 
@@ -399,7 +499,7 @@ function InvoiceCard({
               <Line label="نسب الموظفين" value={workCost} />
             )}
             <Line
-              label="صافي العملية"
+              label="هامش العملية قبل المصروفات العامة"
               value={net}
               strong
               valueClass={tone(net)}
@@ -597,6 +697,22 @@ export default function Operations() {
     queryFn: () => fetchInvoices(from, to),
   })
 
+  const expensesQuery = useQuery({
+    queryKey: [
+      'operations-expenses',
+      format(from, 'yyyy-MM-dd'),
+      format(to, 'yyyy-MM-dd'),
+      profile?.role === 'branch_manager' ? profile.branch_id : 'all-branches',
+    ],
+    queryFn: () =>
+      fetchOperationsExpenses(
+        from,
+        to,
+        profile?.role === 'branch_manager' ? profile.branch_id : null,
+        profile?.role === 'branch_manager'
+      ),
+  })
+
   const branches = branchesQuery.data ?? []
   const employees = employeesQuery.data ?? []
   const branchName = (id: string) =>
@@ -614,10 +730,23 @@ export default function Operations() {
     ].some((v) => v.toLowerCase().includes(term))
   })
 
+  const expenses = (expensesQuery.data ?? []).filter((expense) => {
+    if (branchFilter !== 'all' && expense.branch_id !== branchFilter) return false
+    if (!term) return true
+    return expense.searchable.some((value) => value.toLowerCase().includes(term))
+  })
+
   const revenue = round2(invoices.reduce((s, i) => s + i.total_price, 0))
   const jobExpenses = round2(invoices.reduce((s, i) => s + jobExpensesOf(i), 0))
   const workCost = round2(invoices.reduce((s, i) => s + workCostOf(i), 0))
   const net = round2(revenue - jobExpenses - workCost)
+  const expensesTotal = round2(expenses.reduce((sum, expense) => sum + expense.amount, 0))
+  const generalExpensesTotal = round2(
+    expenses
+      .filter((expense) => expense.type === 'مصروف عام')
+      .reduce((sum, expense) => sum + expense.amount, 0)
+  )
+  const netAfterExpenses = round2(net - generalExpensesTotal)
 
   const navBtnClass =
     'rounded-lg border border-ink-700 bg-ink-900 text-ink-100 transition ' +
@@ -744,8 +873,7 @@ export default function Operations() {
           className="rounded-lg border border-brand-700 bg-brand-900/40 text-sm text-brand-100"
           style={pad(16)}
         >
-          مقدرتش أحمّل العمليات. اتأكد إنك داخل بحساب المناجر وإن ملفات الـ SQL
-          اتشغلت.
+          حصل خطأ في تحميل العمليات
         </p>
       )}
 
@@ -761,9 +889,9 @@ export default function Operations() {
               value={money(revenue)}
               valueClass="text-emerald-400"
             />
-            <Stat label="مصروفات الشغل" value={money(jobExpenses)} />
+            <Stat label="مصروفات الفواتير" value={money(jobExpenses)} />
             <Stat
-              label="الصافي بعد نسب الموظفين"
+              label="الربح قبل المصروفات العامة"
               value={money(net)}
               valueClass={tone(net)}
             />
@@ -789,11 +917,77 @@ export default function Operations() {
           )}
 
           <p className="text-xs text-ink-400">
-            صافي العملية = سعر الفاتورة − مصروفات الشغل − نسب الموظفين. ده من غير
-            اليوميات والمصروفات العامة، اللي بتظهر في الملخصات المالية.
+            هامش العملية = سعر الفاتورة − مصروفات الفاتورة − نسب الموظفين. تُخصم
+            المصروفات العامة في صافي الربح أسفل الصفحة.
           </p>
         </>
       )}
+
+      <section className="flex flex-col" style={{ gap: 12 }}>
+        <div className="flex flex-wrap items-center justify-between" style={{ gap: 12 }}>
+          <h2 className="text-xl font-bold">مصروفات الشغل</h2>
+        </div>
+
+        {expensesQuery.isLoading && <p className="text-ink-400">جاري تحميل المصروفات...</p>}
+
+        {expensesQuery.error && (
+          <p
+            className="rounded-lg border border-brand-700 bg-brand-900/40 text-sm text-brand-100"
+            style={pad(16)}
+          >
+            حصل خطأ في تحميل المصروفات
+          </p>
+        )}
+
+        {expensesQuery.data && expenses.length === 0 && (
+          <p className="text-ink-400">لا توجد مصروفات</p>
+        )}
+
+        {expensesQuery.data && (
+          <section className="grid grid-cols-1 sm:grid-cols-3" style={{ gap: 12 }}>
+            <Stat label="إجمالي المصروفات" value={money(expensesTotal)} />
+            <Stat label="الربح قبل المصروفات" value={money(net)} valueClass={tone(net)} />
+            <Stat
+              label="صافي الربح بعد المصروفات"
+              value={money(netAfterExpenses)}
+              valueClass={netAfterExpenses < 0 ? 'text-red-400' : tone(netAfterExpenses)}
+            />
+          </section>
+        )}
+
+        {expenses.length > 0 && (
+          <div className="flex flex-col" style={{ gap: 10 }}>
+            {expenses.map((expense) => (
+              <article key={expense.id} className={cardClass} style={pad(16)}>
+                <div className="flex flex-wrap items-start justify-between" style={{ gap: 12 }}>
+                  <div className="flex flex-col" style={{ gap: 6 }}>
+                    <div className="flex flex-wrap items-center" style={{ gap: 8 }}>
+                      <span className="rounded-full border border-ink-700 text-xs text-ink-300" style={pad(4, 10)}>
+                        {expense.type}
+                      </span>
+                      <span className="text-sm text-ink-400">
+                        {format(
+                          new Date(expense.date),
+                          expense.date.length === 10 ? 'dd/MM/yyyy' : 'dd/MM/yyyy · HH:mm',
+                          { locale: ar }
+                        )}
+                      </span>
+                    </div>
+                    <p className="font-semibold text-ink-100">{expense.description}</p>
+                    {expense.invoice && (
+                      <p className="text-sm text-ink-300">{expense.invoice}</p>
+                    )}
+                    {expense.recorded_by && (
+                      <p className="text-xs text-ink-400">سجّله: {expense.recorded_by}</p>
+                    )}
+                  </div>
+                  <p className="shrink-0 font-bold text-ink-100">{money(expense.amount)}</p>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
 
       {editing && (
         <EditInvoiceModal
